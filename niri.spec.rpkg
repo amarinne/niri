@@ -24,7 +24,7 @@
 # Convince rust-srpm-macros to use Cargo.lock with the Smithay commit.
 %global __cargo_common_opts %{?_smp_mflags} -Z avoid-dev-deps --locked
 
-%global version {{{ git_dir_version }}}
+%global version {{{ git describe --tags --long --abbrev=8 --match 'v[0-9]*' | sed 's/^v//;s/-\([0-9]*\)-g/.git.\1./' }}}
 
 Name:           niri
 Version:        %{version}
