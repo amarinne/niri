@@ -117,6 +117,12 @@ pub struct ResolvedWindowRules {
     /// Whether to enable VRR on this window's primary output if it is on-demand.
     pub variable_refresh_rate: Option<VrrRule>,
 
+    /// Whether to send timer-driven frame callbacks to hidden windows, including during DPMS.
+    pub force_render: Option<bool>,
+
+    /// Frame callbacks per second for force-render (defaults to 60).
+    pub force_render_fps: Option<u32>,
+
     /// Multiplier for all scroll events sent to this window.
     pub scroll_factor: Option<f64>,
 
@@ -305,6 +311,12 @@ impl ResolvedWindowRules {
                 }
                 if let Some(x) = rule.variable_refresh_rate {
                     resolved.variable_refresh_rate = Some(x);
+                }
+                if let Some(x) = rule.force_render {
+                    resolved.force_render = Some(x);
+                }
+                if let Some(x) = rule.force_render_fps {
+                    resolved.force_render_fps = Some(x.0);
                 }
                 if let Some(x) = rule.scroll_factor {
                     resolved.scroll_factor = Some(x.0);

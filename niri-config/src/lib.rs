@@ -1122,6 +1122,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_force_render_fps() {
+        for fps in [1, 15, 1001, u32::MAX] {
+            let parsed = do_parse(&format!(
+                "window-rule {{ force-render true; force-render-fps {fps}; }}"
+            ));
+            assert_eq!(parsed.window_rules[0].force_render, Some(true));
+            assert_eq!(
+                parsed.window_rules[0].force_render_fps,
+                Some(crate::window_rule::ForceRenderFps(fps))
+            );
+        }
+        let parsed = do_parse("window-rule { force-render false; }");
+        assert_eq!(parsed.window_rules[0].force_render, Some(false));
+        assert!(parsed.window_rules[0].force_render_fps.is_none());
+        for rate in ["0", "-1", "7.5", "\"15\""] {
+            assert!(
+                Config::parse_mem(&format!("window-rule {{ force-render-fps {rate}; }}")).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn parse_on_xdg_activate() {
         let parsed = do_parse(
             r#"
@@ -2384,6 +2406,8 @@ mod tests {
                     variable_refresh_rate: Some(
                         FullscreenOnly,
                     ),
+                    force_render: None,
+                    force_render_fps: None,
                     default_column_display: Some(
                         Tabbed,
                     ),

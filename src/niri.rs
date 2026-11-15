@@ -2813,6 +2813,12 @@ impl Niri {
             )
             .unwrap();
 
+        event_loop
+            .insert_source(Timer::immediate(), |_, _, state| {
+                TimeoutAction::ToDuration(state.niri.send_force_render_callbacks())
+            })
+            .unwrap();
+
         let socket_name = create_wayland_socket.then(|| {
             let socket_source = ListeningSocketSource::new_auto().unwrap();
             let socket_name = socket_source.socket_name().to_os_string();
@@ -5592,6 +5598,20 @@ impl Niri {
                 should_send,
             );
         }
+    }
+
+    fn send_force_render_callbacks(&mut self) -> Duration {
+        let mut next = Duration::from_secs(1);
+        let Some(output) = self.output_state.keys().next().cloned() else {
+            return next;
+        };
+        let now = get_monotonic_time();
+        self.layout.with_windows_mut(|mapped, _| {
+            if let Some(delay) = mapped.send_hidden_frame(&output, now, self.monitors_active) {
+                next = next.min(delay);
+            }
+        });
+        next
     }
 
     pub fn send_frame_callbacks_on_fallback_timer(&mut self) {

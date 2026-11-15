@@ -70,6 +70,10 @@ pub struct WindowRule {
     pub block_out_from: Option<BlockOutFrom>,
     #[knuffel(child, unwrap(argument))]
     pub variable_refresh_rate: Option<VrrRule>,
+    #[knuffel(child, unwrap(argument))]
+    pub force_render: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub force_render_fps: Option<ForceRenderFps>,
     #[knuffel(child, unwrap(argument, str))]
     pub default_column_display: Option<ColumnDisplay>,
     #[knuffel(child)]
@@ -84,6 +88,33 @@ pub struct WindowRule {
     pub background_effect: BackgroundEffectRule,
     #[knuffel(child, default)]
     pub popups: PopupsRule,
+}
+
+/// Positive frame callback rate for the force-render timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForceRenderFps(pub u32);
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for ForceRenderFps {
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        <u32 as knuffel::DecodeScalar<S>>::type_check(type_name, ctx);
+    }
+
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let fps = <u32 as knuffel::DecodeScalar<S>>::raw_decode(val, ctx)?;
+        if fps == 0 {
+            return Err(DecodeError::conversion(
+                val,
+                "frame rate must be at least 1",
+            ));
+        }
+        Ok(Self(fps))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

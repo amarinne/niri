@@ -55,6 +55,8 @@ window-rule {
     block-out-from "screencast"
     // block-out-from "screen-capture"
     variable-refresh-rate true
+    force-render true
+    force-render-fps 15
     default-column-display "tabbed"
     default-floating-position x=100 y=200 relative-to="bottom-left"
     scroll-factor 0.75
@@ -753,6 +755,35 @@ window-rule {
     default-column-width { proportion 0.8; }
 }
 ```
+
+#### `force-render`, `force-render-fps`
+
+Set `force-render true` to keep a window running while none of its surfaces, including pop-ups, are visible on any output.
+This also applies while monitors are powered off.
+Visible windows keep their normal frame callback timing.
+
+Set `force-render-fps` to the desired number of frame callbacks per second.
+The value must be a positive integer; the default is 60.
+This property takes effect only with `force-render true` and does not set the game's own frame limit.
+A separate timer sends callbacks even when all outputs are idle.
+
+By default, hidden windows receive about one callback per second to save GPU power, and receive none while monitors are powered off.
+Use these properties for games that need to keep running while hidden, including X11 games using FIFO presentation through xwayland-satellite.
+
+```kdl
+window-rule {
+    match app-id=r#"^ffxiv_dx11\.exe$"#
+    force-render true
+    force-render-fps 15
+}
+```
+
+Set `force-render false` to restore the default behavior.
+Like other dynamic properties, the last matching rule that sets each property takes precedence.
+With no outputs connected, callbacks remain paused.
+
+These fork properties adapt the names and timer-based callback pacing from [upstream PR #2609](https://github.com/niri-wm/niri/pull/2609), head `e32bf5ebc81137b9f5e8fffda21c0e027a0e9ab6`.
+This fork uses an independent timer so hidden windows continue running without output redraws, including during monitor power-off.
 
 #### `scroll-factor`
 

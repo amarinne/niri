@@ -6,6 +6,7 @@ use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement as _;
+use smithay::desktop::utils::surface_primary_scanout_output;
 use smithay::desktop::{PopupKind, PopupManager, Window};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
@@ -79,6 +80,9 @@ pub struct Mapped {
     /// We set this after sending a configure to give invisible windows a chance to respond to
     /// resizes immediately, without waiting for a 1 second throttled callback.
     needs_frame_callback: bool,
+
+    /// Last attempt to send frame callbacks from the hidden-window timer.
+    last_hidden_frame: Option<Duration>,
 
     /// Data of the offscreen element rendered in place of this window.
     ///
@@ -288,6 +292,7 @@ impl Mapped {
             need_to_recompute_rules: false,
             needs_configure: false,
             needs_frame_callback: false,
+            last_hidden_frame: None,
             offscreen_data: RefCell::new(None),
             is_urgent: false,
             is_focused: false,
@@ -570,6 +575,13 @@ impl Mapped {
         T: Into<Duration>,
         F: FnMut(&WlSurface, &SurfaceData) -> Option<Output> + Copy,
     {
+        // The dedicated timer paces opted-in hidden windows. Keep the usual primary-output
+        // path and configure-response callbacks, but disable the ordinary overdue fallback.
+        let throttle = if self.hidden_frame_interval(true).is_some() {
+            None
+        } else {
+            throttle
+        };
         let needs_frame_callback = self.needs_frame_callback;
         self.needs_frame_callback = false;
 
@@ -583,6 +595,47 @@ impl Mapped {
             needs_frame_callback.then(|| output.clone())
         };
         self.window.send_frame(output, time, throttle, should_send);
+    }
+
+    pub fn hidden_frame_interval(&self, monitors_active: bool) -> Option<Duration> {
+        if self.rules.force_render != Some(true) {
+            return None;
+        }
+        let rate = self.rules.force_render_fps.unwrap_or(60);
+        let mut visible = false;
+        if monitors_active {
+            self.window.with_surfaces(|surface, states| {
+                visible |= surface_primary_scanout_output(surface, states).is_some();
+            });
+        }
+        (!visible)
+            .then(|| Duration::from_secs_f64(1. / f64::from(rate)).max(Duration::from_nanos(1)))
+    }
+
+    /// Returns the time until this window next needs the hidden-window timer.
+    pub fn send_hidden_frame(
+        &mut self,
+        output: &Output,
+        now: Duration,
+        monitors_active: bool,
+    ) -> Option<Duration> {
+        let Some(interval) = self.hidden_frame_interval(monitors_active) else {
+            self.last_hidden_frame = None;
+            return None;
+        };
+        if let Some(last) = self.last_hidden_frame {
+            let remaining = interval.saturating_sub(now.saturating_sub(last));
+            if !remaining.is_zero() {
+                return Some(remaining);
+            }
+        }
+
+        // Use Smithay's shared throttle state, including callbacks from output redraws and
+        // the ordinary fallback timer. Bypass the configure-response override in send_frame().
+        self.window
+            .send_frame(output, now, Some(interval), |_, _| None);
+        self.last_hidden_frame = Some(now);
+        Some(interval)
     }
 
     pub fn update_tiled_state(&self, prefer_no_csd: bool) {
