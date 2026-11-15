@@ -2962,6 +2962,59 @@ fn interactive_move_onto_last_workspace() {
 }
 
 #[test]
+fn overview_move_prunes_empty_source_workspace() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::ToggleOverview,
+        Op::AdvanceAnimations { msec_delta: 1000 },
+        Op::InteractiveMoveBegin {
+            window: 1,
+            output_idx: 1,
+            px: 0.,
+            py: 0.,
+        },
+        Op::InteractiveMoveUpdate {
+            window: 1,
+            dx: 1000.,
+            dy: 0.,
+            output_idx: 1,
+            px: 0.,
+            py: 0.,
+        },
+    ]);
+    let MonitorSet::Normal { monitors, .. } = &layout.monitor_set else {
+        unreachable!()
+    };
+    let source_id = monitors[0].workspaces[0].id();
+    let target = monitors[0].workspaces_render_geo().nth(1).unwrap();
+    let center = target.loc + target.size.to_point().downscale(2.);
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveUpdate {
+                window: 1,
+                dx: 0.,
+                dy: 0.,
+                output_idx: 1,
+                px: center.x,
+                py: center.y,
+            },
+            Op::InteractiveMoveEnd { window: 1 },
+        ],
+    );
+    let MonitorSet::Normal { monitors, .. } = &layout.monitor_set else {
+        unreachable!()
+    };
+    let mon = &monitors[0];
+    assert!(mon.workspaces.iter().all(|ws| ws.id() != source_id));
+    assert!(mon.workspaces[mon.active_workspace_idx].has_window(&1));
+    assert!(layout.overview_open);
+}
+
+#[test]
 fn interactive_move_onto_first_empty_workspace() {
     let ops = [
         Op::AddOutput(1),

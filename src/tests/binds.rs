@@ -513,6 +513,31 @@ fn inhibiting() {
 }
 
 #[test]
+fn wheel_binds_respect_shortcut_inhibition() {
+    let (mut f, id, surface) = set_up("binds { WheelScrollDown { close-window; }; }");
+    let scroll = |f: &mut Fixture| {
+        let pointer = f.client(id).state.virtual_pointer();
+        pointer.axis_source(wl_pointer::AxisSource::Wheel);
+        pointer.axis_discrete(0, wl_pointer::Axis::VerticalScroll, 15., 1);
+        pointer.frame();
+        f.roundtrip(id);
+    };
+    let count = f.niri().test_action_count;
+    scroll(&mut f);
+    assert_eq!(f.niri().test_action_count, count + 1);
+
+    let inhibitor = f.client(id).state.inhibit_shortcuts(&surface);
+    f.roundtrip(id);
+    scroll(&mut f);
+    assert_eq!(f.niri().test_action_count, count + 1);
+
+    inhibitor.destroy();
+    f.roundtrip(id);
+    scroll(&mut f);
+    assert_eq!(f.niri().test_action_count, count + 2);
+}
+
+#[test]
 fn layouts() {
     let c = r#"
     input {
