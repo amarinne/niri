@@ -36,6 +36,7 @@ use crate::handlers::image_copy_capture::{source_mapped_id, source_output};
 use crate::input::pick_window_grab::PickWindowGrab;
 use crate::layout::workspace::WorkspaceId;
 use crate::niri::State;
+use crate::output_reservation::ClientId;
 use crate::utils::{version, with_toplevel_role};
 use crate::window::Mapped;
 
@@ -53,6 +54,8 @@ pub struct IpcServer {
 }
 
 struct ClientCtx {
+    /// Owner of the output reservations that this connection makes.
+    client: ClientId,
     event_loop: LoopHandle<'static, State>,
     scheduler: Scheduler<()>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
@@ -168,7 +171,9 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
 
     let ipc_server = state.niri.ipc_server.as_ref().unwrap();
 
+    let client = state.niri.output_reservations.next_id();
     let ctx = ClientCtx {
+        client,
         event_loop: state.niri.event_loop.clone(),
         scheduler: state.niri.scheduler.clone(),
         ipc_outputs: state.backend.ipc_outputs(),
@@ -176,10 +181,13 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
         event_stream_state: ipc_server.event_stream_state.clone(),
     };
 
+    let event_loop = state.niri.event_loop.clone();
     let future = async move {
         if let Err(err) = handle_client(ctx, stream).await {
             warn!("error handling IPC client: {err:?}");
         }
+        // The connection is gone, so its reservations end.
+        event_loop.insert_idle(move |state| state.release_client_reservations(client));
     };
     if let Err(err) = state.niri.scheduler.schedule(future) {
         warn!("error scheduling IPC stream future: {err:?}");
@@ -405,8 +413,10 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
         Request::Output { output, action } => {
             action.validate()?;
 
-            let ipc_outputs = ctx.ipc_outputs.lock().unwrap();
-            let found = ipc_outputs
+            let found = ctx
+                .ipc_outputs
+                .lock()
+                .unwrap()
                 .values()
                 .any(|o| OutputName::from_ipc_output(o).matches(&output));
             let response = if found {
@@ -414,11 +424,22 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             } else {
                 OutputConfigChanged::OutputWasMissing
             };
-            drop(ipc_outputs);
 
+            let (tx, rx) = async_channel::bounded(1);
             ctx.event_loop.insert_idle(move |state| {
-                state.apply_transient_output_config(&output, action);
+                let reserved = state.output_is_reserved(&output);
+                if !reserved {
+                    state.apply_transient_output_config(&output, action);
+                }
+                let _ = tx.send_blocking(reserved);
             });
+            if rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error applying output config"))?
+            {
+                return Err(String::from("the output is reserved by another client"));
+            }
 
             Response::OutputConfigChanged(response)
         }
@@ -449,6 +470,22 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             Response::FocusedOutput(output)
         }
         Request::EventStream => Response::Handled,
+        request @ (Request::ReserveOutput { .. }
+        | Request::ApplyReservedOutput { .. }
+        | Request::ReleaseOutput { .. }
+        | Request::OutputReservations) => {
+            let client = ctx.client;
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let reply = state.handle_reservation_request(client, request);
+                let _ = tx.send_blocking(reply);
+            });
+            let reply = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error handling output reservation"))?;
+            Response::OutputReservation(reply?)
+        }
         Request::OverviewState => {
             let state = ctx.event_stream_state.borrow();
             let is_open = state.overview.is_open;

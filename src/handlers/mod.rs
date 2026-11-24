@@ -827,6 +827,10 @@ impl OutputManagementHandler for State {
         self.niri.config.borrow_mut().outputs = config;
         self.reload_output_config();
     }
+
+    fn output_config_allowed(&self, config: &niri_config::Outputs) -> bool {
+        !self.output_config_changes_reserved(config)
+    }
 }
 
 impl MutterX11InteropHandler for State {}

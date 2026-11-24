@@ -475,6 +475,7 @@ pub struct Niri {
 
     pub ipc_server: Option<IpcServer>,
     pub ipc_outputs_changed: bool,
+    pub output_reservations: crate::output_reservation::OutputReservations,
 
     pub satellite: Option<Satellite>,
 
@@ -1770,6 +1771,7 @@ impl State {
         let mut reload_xkb = false;
         let mut libinput_config_changed = false;
         let mut output_config_changed = false;
+        let mut file_output_config_changed = false;
         let mut preserved_output_config = None;
         let mut window_rules_changed = false;
         let mut layer_rules_changed = false;
@@ -1823,6 +1825,7 @@ impl State {
 
         if config.outputs != self.niri.config_file_output_config {
             output_config_changed = true;
+            file_output_config_changed = true;
             self.niri
                 .config_file_output_config
                 .clone_from(&config.outputs);
@@ -1949,6 +1952,10 @@ impl State {
 
         if ignored_nodes_changed {
             self.backend.update_ignored_nodes_config(&mut self.niri);
+        }
+
+        if file_output_config_changed {
+            self.keep_reserved_outputs_on_reload();
         }
 
         if output_config_changed {
@@ -2108,6 +2115,8 @@ impl State {
 
         let config = self.niri.config.borrow().outputs.clone();
         self.niri.output_management_state.on_config_changed(config);
+
+        self.refresh_output_revisions();
     }
 
     pub fn modify_output_config<F>(&mut self, name: &str, fun: F)
@@ -2237,6 +2246,8 @@ impl State {
         self.niri.ipc_outputs_changed = false;
 
         let _span = tracy_client::span!("State::refresh_ipc_outputs");
+
+        self.end_reservations_of_removed_outputs();
 
         for ipc_output in self.backend.ipc_outputs().lock().unwrap().values_mut() {
             let logical = self
@@ -3027,6 +3038,7 @@ impl Niri {
 
             ipc_server,
             ipc_outputs_changed: false,
+            output_reservations: Default::default(),
 
             satellite: None,
 

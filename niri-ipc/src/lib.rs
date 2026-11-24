@@ -119,6 +119,33 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Reserve an output for exclusive configuration by this connection.
+    ///
+    /// The reservation ends when this connection closes, when the output disappears, or on
+    /// [`Request::ReleaseOutput`]. When it ends, niri restores the settings that the output had
+    /// when it was reserved.
+    ReserveOutput {
+        /// Exact connector name of the output.
+        output: String,
+    },
+    /// Apply settings to an output reserved by this connection.
+    ///
+    /// niri replies after it has applied the settings.
+    ApplyReservedOutput {
+        /// Reservation id from [`ReservationReply::Granted`].
+        reservation: u64,
+        /// Settings revision that the client last saw.
+        expected_revision: u64,
+        /// Complete settings to apply.
+        settings: OutputSettings,
+    },
+    /// Restore the reserved output's settings and end the reservation.
+    ReleaseOutput {
+        /// Reservation id from [`ReservationReply::Granted`].
+        reservation: u64,
+    },
+    /// Request the list of current output reservations.
+    OutputReservations,
 }
 
 /// Reply from niri to client.
@@ -165,6 +192,8 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// Output reservation result.
+    OutputReservation(ReservationReply),
 }
 
 /// Overview information.
@@ -1562,6 +1591,157 @@ pub enum OutputConfigChanged {
     Applied,
     /// The target output was not found, the change will be applied when it is connected.
     OutputWasMissing,
+}
+
+/// Output settings that a reservation holder controls.
+///
+/// `None` values keep niri's automatic choice.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OutputSettings {
+    /// Whether the output is turned off.
+    pub off: bool,
+    /// Output mode.
+    pub mode: Option<ModeSetting>,
+    /// Modeline, which takes precedence over the mode.
+    pub modeline: Option<Modeline>,
+    /// Scale factor.
+    pub scale: Option<f64>,
+    /// Transform.
+    pub transform: Transform,
+    /// Logical position.
+    pub position: Option<ConfiguredPosition>,
+    /// Variable refresh rate.
+    pub vrr: Option<VrrSetting>,
+    /// Maximum bits per color channel.
+    pub max_bpc: Option<u32>,
+}
+
+/// Output mode in [`OutputSettings`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ModeSetting {
+    /// Whether this is a custom mode that the output does not advertise.
+    pub custom: bool,
+    /// Width in physical pixels.
+    pub width: u16,
+    /// Height in physical pixels.
+    pub height: u16,
+    /// Refresh rate in hertz.
+    pub refresh: Option<f64>,
+}
+
+/// Modeline in [`OutputSettings`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Modeline {
+    /// Pixel clock in MHz.
+    pub clock: f64,
+    /// Horizontal active pixels.
+    pub hdisplay: u16,
+    /// Horizontal sync pulse start.
+    pub hsync_start: u16,
+    /// Horizontal sync pulse end.
+    pub hsync_end: u16,
+    /// Horizontal total.
+    pub htotal: u16,
+    /// Vertical active pixels.
+    pub vdisplay: u16,
+    /// Vertical sync pulse start.
+    pub vsync_start: u16,
+    /// Vertical sync pulse end.
+    pub vsync_end: u16,
+    /// Vertical total.
+    pub vtotal: u16,
+    /// Horizontal sync polarity.
+    pub hsync_polarity: HSyncPolarity,
+    /// Vertical sync polarity.
+    pub vsync_polarity: VSyncPolarity,
+}
+
+/// Variable refresh rate in [`OutputSettings`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VrrSetting {
+    /// Whether VRR is enabled only on demand.
+    pub on_demand: bool,
+}
+
+/// State that an output shows.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EffectiveOutput {
+    /// Width in physical pixels.
+    pub width: u16,
+    /// Height in physical pixels.
+    pub height: u16,
+    /// Refresh rate in millihertz.
+    pub refresh_rate: u32,
+    /// Logical X position.
+    pub x: i32,
+    /// Logical Y position.
+    pub y: i32,
+    /// Scale factor.
+    pub scale: f64,
+    /// Transform.
+    pub transform: Transform,
+}
+
+/// An output reservation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReservedOutput {
+    /// Reservation id.
+    pub reservation: u64,
+    /// Random id of this niri process.
+    pub compositor: u64,
+    /// Id of this appearance of the output.
+    pub incarnation: u64,
+    /// Connector name.
+    pub output: String,
+    /// Revision of the settings, which advances on every change.
+    pub revision: u64,
+    /// Current settings.
+    pub settings: OutputSettings,
+    /// Current effective state, or `None` while the output is off.
+    pub effective: Option<EffectiveOutput>,
+}
+
+/// Output reservation result.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum ReservationReply {
+    /// The connection now holds the output. The settings are restored when the reservation
+    /// ends.
+    Granted(ReservedOutput),
+    /// The settings were applied.
+    Applied(ReservedOutput),
+    /// The reservation ended.
+    Released {
+        /// Reservation id.
+        reservation: u64,
+        /// Whether restoring changed the settings.
+        restored: bool,
+    },
+    /// Another reservation holds the output.
+    Busy {
+        /// Id of the current reservation.
+        reservation: u64,
+    },
+    /// No output has this connector name.
+    Missing,
+    /// The expected revision is stale. Nothing changed.
+    Conflict(ReservedOutput),
+    /// This connection holds no such reservation.
+    Lost,
+    /// All current reservations.
+    Reservations(Vec<ReservedOutput>),
 }
 
 /// A workspace.

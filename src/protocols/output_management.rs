@@ -50,6 +50,8 @@ pub struct OutputManagementManagerGlobalData {
 pub trait OutputManagementHandler {
     fn output_management_state(&mut self) -> &mut OutputManagementManagerState;
     fn apply_output_config(&mut self, config: niri_config::Outputs);
+    /// Whether a configuration leaves every reserved output unchanged.
+    fn output_config_allowed(&self, config: &niri_config::Outputs) -> bool;
 }
 
 struct OutputConfigurationData {
@@ -508,6 +510,12 @@ where
                     return;
                 }
 
+                let allowed = niri_config::Outputs(new_config.values().cloned().collect());
+                if !state.output_config_allowed(&allowed) {
+                    conf.failed();
+                    return;
+                }
+
                 state.apply_output_config(new_config.into_values().collect());
                 // FIXME: verify that it had been applied successfully (which may be difficult).
                 conf.succeeded();
@@ -534,6 +542,12 @@ where
 
                 let any_enabled = new_config.values().any(|c| !c.off);
                 if !any_enabled {
+                    conf.failed();
+                    return;
+                }
+
+                let allowed = niri_config::Outputs(new_config.values().cloned().collect());
+                if !state.output_config_allowed(&allowed) {
                     conf.failed();
                     return;
                 }
