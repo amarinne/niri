@@ -7,8 +7,8 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::RegistrationToken;
 use input::event::gesture::GestureEventCoordinates as _;
 use niri_config::{
-    Action, Bind, Binds, BoundAction, Config, Key, ModKey, Modifiers, MruDirection, SwitchBinds,
-    Trigger,
+    Action, Bind, Binds, BoundAction, Config, Key, ModKey, Modifiers, MruDirection, MruFilter,
+    MruScope, SwitchBinds, Trigger, WorkspaceReference,
 };
 use niri_ipc::LayoutSwitchTarget;
 use smithay::backend::input::{
@@ -54,14 +54,15 @@ use self::spatial_movement_grab::SpatialMovementGrab;
 use crate::dbus::freedesktop_a11y::KbMonBlock;
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell::GlobalShortcutsPortalBinds;
+use crate::input::click_grab::ClickGrab;
 use crate::layout::scrolling::ScrollDirection;
 use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, Niri, PointerVisibility, State};
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
-use crate::utils::spawning::{spawn, spawn_sh};
-use crate::utils::{center, get_monotonic_time, CastSessionId, ResizeEdge};
+use crate::utils::{center, get_monotonic_time, with_toplevel_role, CastSessionId, ResizeEdge};
 use crate::window::mapped::MappedId;
+use crate::window::Mapped;
 
 pub mod backend_ext;
 pub mod click_grab;
@@ -776,13 +777,13 @@ impl State {
         // Handle the bind, if the result came with one.
         if let Some(bind) = result.into_bind() {
             if pressed && bind.repeat {
-                self.start_key_repeat(bind.clone());
+                self.start_bind_repeat(bind.clone());
             }
             self.handle_bind(bind, pressed, time);
         }
     }
 
-    fn start_key_repeat(&mut self, bind: Bind) {
+    fn start_bind_repeat(&mut self, bind: Bind) {
         if !bind.repeat {
             return;
         }
@@ -949,6 +950,14 @@ impl State {
 
                 self.backend.suspend();
             }
+            Action::PowerKeySuspend => {
+                // Don't let the key press that woke the system up put it right back to sleep.
+                if self.niri.should_ignore_power_key() {
+                    return;
+                }
+
+                self.do_action(Action::Suspend, allow_when_locked, time);
+            }
             Action::PowerOffMonitors => {
                 self.niri.deactivate_monitors(&mut self.backend);
             }
@@ -981,11 +990,11 @@ impl State {
             }
             Action::Spawn(command) => {
                 let (token, _) = self.niri.activation_state.create_external_token(None);
-                spawn(command, Some(token.clone()));
+                self.spawner.spawn(command, Some(token.clone()));
             }
             Action::SpawnSh(command) => {
                 let (token, _) = self.niri.activation_state.create_external_token(None);
-                spawn_sh(command, Some(token.clone()));
+                self.spawner.spawn_sh(command, Some(token.clone()));
             }
             Action::DoScreenTransition(delay_ms) => {
                 self.backend.with_primary_renderer(|renderer| {
@@ -1234,16 +1243,33 @@ impl State {
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::FocusWindowPrevious => {
-                let current = self.niri.layout.focus().map(|win| win.id());
-                if let Some(window) = self
-                    .niri
-                    .layout
+            Action::FocusWindowPrevious(scope, filter) => {
+                let layout = &self.niri.layout;
+                let current = layout.focus();
+                let app_id =
+                    |win: &Mapped| with_toplevel_role(win.toplevel(), |role| role.app_id.clone());
+
+                let current_app_id = current
+                    .filter(|_| filter == MruFilter::AppId)
+                    .and_then(app_id);
+
+                if let Some(window) = layout
                     .windows()
-                    .map(|(_, win)| win)
-                    .filter(|win| Some(win.id()) != current)
-                    .max_by_key(|win| win.get_focus_timestamp())
-                    .map(|win| win.window.clone())
+                    .filter(|(_, win)| Some(win.id()) != current.map(|win| win.id()))
+                    .filter(|(mon, win)| match scope {
+                        MruScope::All => true,
+                        MruScope::Output => mon.map(|mon| mon.output()) == layout.active_output(),
+                        MruScope::Workspace => layout
+                            .active_workspace()
+                            .is_some_and(|ws| ws.has_window(&win.window)),
+                    })
+                    .filter(|(_, win)| {
+                        current_app_id
+                            .as_ref()
+                            .is_none_or(|current| app_id(win).as_ref() == Some(current))
+                    })
+                    .max_by_key(|(_, win)| win.get_focus_timestamp())
+                    .map(|(_, win)| win.window.clone())
                 {
                     // Commit current focus so repeated focus-window-previous works as expected.
                     self.niri.mru_apply_keyboard_commit();
@@ -1266,36 +1292,36 @@ impl State {
                     }
                 });
             }
-            Action::MoveColumnLeft => {
+            Action::MoveColumnLeft(focus) => {
                 if self.niri.screenshot_ui.is_open() {
                     self.niri.screenshot_ui.move_left();
                 } else {
-                    self.niri.layout.move_left();
+                    self.niri.layout.move_left(focus);
                     self.maybe_warp_cursor_to_focus();
                 }
 
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::MoveColumnRight => {
+            Action::MoveColumnRight(focus) => {
                 if self.niri.screenshot_ui.is_open() {
                     self.niri.screenshot_ui.move_right();
                 } else {
-                    self.niri.layout.move_right();
+                    self.niri.layout.move_right(focus);
                     self.maybe_warp_cursor_to_focus();
                 }
 
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::MoveColumnToFirst => {
-                self.niri.layout.move_column_to_first();
+            Action::MoveColumnToFirst(focus) => {
+                self.niri.layout.move_column_to_first(focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::MoveColumnToLast => {
-                self.niri.layout.move_column_to_last();
+            Action::MoveColumnToLast(focus) => {
+                self.niri.layout.move_column_to_last(focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
@@ -1312,7 +1338,7 @@ impl State {
                         self.maybe_warp_cursor_to_focus();
                     }
                 } else {
-                    self.niri.layout.move_left();
+                    self.niri.layout.move_left(true);
                     self.maybe_warp_cursor_to_focus();
                 }
 
@@ -1331,29 +1357,29 @@ impl State {
                         self.maybe_warp_cursor_to_focus();
                     }
                 } else {
-                    self.niri.layout.move_right();
+                    self.niri.layout.move_right(true);
                     self.maybe_warp_cursor_to_focus();
                 }
 
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::MoveWindowDown => {
+            Action::MoveWindowDown(focus) => {
                 if self.niri.screenshot_ui.is_open() {
                     self.niri.screenshot_ui.move_down();
                 } else {
-                    self.niri.layout.move_down();
+                    self.niri.layout.move_down(focus);
                     self.maybe_warp_cursor_to_focus();
                 }
 
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::MoveWindowUp => {
+            Action::MoveWindowUp(focus) => {
                 if self.niri.screenshot_ui.is_open() {
                     self.niri.screenshot_ui.move_up();
                 } else {
-                    self.niri.layout.move_up();
+                    self.niri.layout.move_up(focus);
                     self.maybe_warp_cursor_to_focus();
                 }
 
@@ -1680,43 +1706,35 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::MoveWindowToWorkspace(reference, focus) => {
-                if let Some((mut output, index)) =
-                    self.niri.find_output_and_workspace_index(reference)
-                {
-                    // The source output is always the active output, so if the target output is
-                    // also the active output, we don't need to use move_to_output().
-                    if let Some(active) = self.niri.layout.active_output() {
-                        if output.as_ref() == Some(active) {
-                            output = None;
-                        }
-                    }
+                let Some((output, index)) = self.niri.resolve_workspace_reference(reference) else {
+                    return;
+                };
 
-                    let activate = if focus {
-                        ActivateWindow::Smart
-                    } else {
-                        ActivateWindow::No
-                    };
+                let activate = if focus {
+                    ActivateWindow::Smart
+                } else {
+                    ActivateWindow::No
+                };
 
-                    if let Some(output) = output {
-                        self.niri
-                            .layout
-                            .move_to_output(None, &output, Some(index), activate);
+                if let Some(output) = output {
+                    self.niri
+                        .layout
+                        .move_to_output(None, &output, Some(index), activate);
 
-                        if focus {
-                            if !self.maybe_warp_cursor_to_focus_centered() {
-                                self.move_cursor_to_output(&output);
-                            }
-                        } else {
-                            self.maybe_warp_cursor_to_focus();
+                    if focus {
+                        if !self.maybe_warp_cursor_to_focus_centered() {
+                            self.move_cursor_to_output(&output);
                         }
                     } else {
-                        self.niri.layout.move_to_workspace(None, index, activate);
                         self.maybe_warp_cursor_to_focus();
                     }
-
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                } else {
+                    self.niri.layout.move_to_workspace(None, index, activate);
+                    self.maybe_warp_cursor_to_focus();
                 }
+
+                // FIXME: granular
+                self.niri.queue_redraw_all();
             }
             Action::MoveWindowToWorkspaceById {
                 window_id: id,
@@ -1774,6 +1792,18 @@ impl State {
                     }
                 }
             }
+            Action::MoveWindowToNewWorkspaceBelow(reference, focus) => {
+                self.move_window_to_new_workspace(reference, true, focus);
+            }
+            Action::MoveWindowToNewWorkspaceAbove(reference, focus) => {
+                self.move_window_to_new_workspace(reference, false, focus);
+            }
+            Action::MoveColumnToNewWorkspaceBelow(reference, focus) => {
+                self.move_column_to_new_workspace(reference, true, focus);
+            }
+            Action::MoveColumnToNewWorkspaceAbove(reference, focus) => {
+                self.move_column_to_new_workspace(reference, false, focus);
+            }
             Action::MoveColumnToWorkspaceDown(focus) => {
                 self.niri.layout.move_column_to_workspace_down(focus);
                 self.maybe_warp_cursor_to_focus();
@@ -1787,35 +1817,29 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::MoveColumnToWorkspace(reference, focus) => {
-                if let Some((mut output, index)) =
-                    self.niri.find_output_and_workspace_index(reference)
-                {
-                    if let Some(active) = self.niri.layout.active_output() {
-                        if output.as_ref() == Some(active) {
-                            output = None;
-                        }
-                    }
+                let Some((output, index)) = self.niri.resolve_workspace_reference(reference) else {
+                    return;
+                };
 
-                    if let Some(output) = output {
-                        self.niri
-                            .layout
-                            .move_column_to_output(&output, Some(index), focus);
-                        if focus && !self.maybe_warp_cursor_to_focus_centered() {
-                            self.move_cursor_to_output(&output);
-                        }
-                    } else {
-                        self.niri.layout.move_column_to_workspace(index, focus);
-                        if focus {
-                            self.maybe_warp_cursor_to_focus();
-                        }
+                if let Some(output) = output {
+                    self.niri
+                        .layout
+                        .move_column_to_output(&output, Some(index), focus);
+                    if focus && !self.maybe_warp_cursor_to_focus_centered() {
+                        self.move_cursor_to_output(&output);
                     }
-
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                } else {
+                    self.niri.layout.move_column_to_workspace(index, focus);
+                    if focus {
+                        self.maybe_warp_cursor_to_focus();
+                    }
                 }
+
+                // FIXME: granular
+                self.niri.queue_redraw_all();
             }
-            Action::MoveColumnToIndex(idx) => {
-                self.niri.layout.move_column_to_index(idx);
+            Action::MoveColumnToIndex(idx, focus) => {
+                self.niri.layout.move_column_to_index(idx, focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
@@ -1855,35 +1879,29 @@ impl State {
                 }
             }
             Action::FocusWorkspace(reference) => {
-                if let Some((mut output, index)) =
-                    self.niri.find_output_and_workspace_index(reference)
-                {
-                    if let Some(active) = self.niri.layout.active_output() {
-                        if output.as_ref() == Some(active) {
-                            output = None;
-                        }
-                    }
+                let Some((output, index)) = self.niri.resolve_workspace_reference(reference) else {
+                    return;
+                };
 
-                    if let Some(output) = output {
-                        self.niri.layout.focus_output(&output);
-                        self.niri.layout.switch_workspace(index);
-                        if !self.maybe_warp_cursor_to_focus_centered() {
-                            self.move_cursor_to_output(&output);
-                        }
+                if let Some(output) = output {
+                    self.niri.layout.focus_output(&output);
+                    self.niri.layout.switch_workspace(index);
+                    if !self.maybe_warp_cursor_to_focus_centered() {
+                        self.move_cursor_to_output(&output);
+                    }
+                } else {
+                    let config = &self.niri.config;
+                    if config.borrow().input.workspace_auto_back_and_forth {
+                        self.niri.layout.switch_workspace_auto_back_and_forth(index);
                     } else {
-                        let config = &self.niri.config;
-                        if config.borrow().input.workspace_auto_back_and_forth {
-                            self.niri.layout.switch_workspace_auto_back_and_forth(index);
-                        } else {
-                            self.niri.layout.switch_workspace(index);
-                        }
-                        self.maybe_warp_cursor_to_focus();
+                        self.niri.layout.switch_workspace(index);
                     }
-                    self.niri.layer_shell_on_demand_focus = None;
-
-                    // FIXME: granular
-                    self.niri.queue_redraw_all();
+                    self.maybe_warp_cursor_to_focus();
                 }
+                self.niri.layer_shell_on_demand_focus = None;
+
+                // FIXME: granular
+                self.niri.queue_redraw_all();
             }
             Action::FocusWorkspacePrevious => {
                 self.niri.layout.switch_workspace_previous();
@@ -1941,18 +1959,18 @@ impl State {
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::SwapWindowRight => {
+            Action::SwapWindowRight(focus) => {
                 self.niri
                     .layout
-                    .swap_window_in_direction(ScrollDirection::Right);
+                    .swap_window_in_direction(ScrollDirection::Right, focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
-            Action::SwapWindowLeft => {
+            Action::SwapWindowLeft(focus) => {
                 self.niri
                     .layout
-                    .swap_window_in_direction(ScrollDirection::Left);
+                    .swap_window_in_direction(ScrollDirection::Left, focus);
                 self.maybe_warp_cursor_to_focus();
                 // FIXME: granular
                 self.niri.queue_redraw_all();
@@ -2060,6 +2078,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::FocusMonitorRight => {
@@ -2069,6 +2090,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::FocusMonitorDown => {
@@ -2078,6 +2102,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::FocusMonitorUp => {
@@ -2087,6 +2114,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::FocusMonitorPrevious => {
@@ -2096,6 +2126,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::FocusMonitorNext => {
@@ -2105,6 +2138,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::FocusMonitor(output) => {
@@ -2114,6 +2150,9 @@ impl State {
                         self.move_cursor_to_output(&output);
                     }
                     self.niri.layer_shell_on_demand_focus = None;
+
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorLeft => {
@@ -2121,6 +2160,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_left_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_left() {
                     self.niri
@@ -2130,6 +2171,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorRight => {
@@ -2137,6 +2180,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_right_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_right() {
                     self.niri
@@ -2146,6 +2191,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorDown => {
@@ -2153,6 +2200,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_down_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_down() {
                     self.niri
@@ -2162,6 +2211,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorUp => {
@@ -2169,6 +2220,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_up_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_up() {
                     self.niri
@@ -2178,6 +2231,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorPrevious => {
@@ -2185,6 +2240,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_previous_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_previous() {
                     self.niri
@@ -2194,6 +2251,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorNext => {
@@ -2201,6 +2260,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_next_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_next() {
                     self.niri
@@ -2210,6 +2271,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitor(output) => {
@@ -2226,6 +2289,8 @@ impl State {
                             self.move_cursor_to_output(&output);
                         }
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWindowToMonitorById { id, output } => {
@@ -2252,6 +2317,9 @@ impl State {
                                 self.move_cursor_to_output(&output);
                             }
                         }
+
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 }
             }
@@ -2260,6 +2328,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_left_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_left() {
                     self.niri.layout.move_column_to_output(&output, None, true);
@@ -2267,6 +2337,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveColumnToMonitorRight => {
@@ -2274,6 +2346,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_right_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_right() {
                     self.niri.layout.move_column_to_output(&output, None, true);
@@ -2281,6 +2355,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveColumnToMonitorDown => {
@@ -2288,6 +2364,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_down_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_down() {
                     self.niri.layout.move_column_to_output(&output, None, true);
@@ -2295,6 +2373,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveColumnToMonitorUp => {
@@ -2302,6 +2382,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_up_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_up() {
                     self.niri.layout.move_column_to_output(&output, None, true);
@@ -2309,6 +2391,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveColumnToMonitorPrevious => {
@@ -2316,6 +2400,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_previous_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_previous() {
                     self.niri.layout.move_column_to_output(&output, None, true);
@@ -2323,6 +2409,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveColumnToMonitorNext => {
@@ -2330,6 +2418,8 @@ impl State {
                     if let Some(target_output) = self.niri.output_next_of(current_output) {
                         self.move_cursor_to_output(&target_output);
                         self.niri.screenshot_ui.move_to_output(target_output);
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 } else if let Some(output) = self.niri.output_next() {
                     self.niri.layout.move_column_to_output(&output, None, true);
@@ -2337,6 +2427,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveColumnToMonitor(output) => {
@@ -2351,6 +2443,8 @@ impl State {
                             self.move_cursor_to_output(&output);
                         }
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::SetColumnWidth(change) => {
@@ -2421,6 +2515,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWorkspaceToMonitorRight => {
@@ -2429,6 +2525,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWorkspaceToMonitorDown => {
@@ -2437,6 +2535,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWorkspaceToMonitorUp => {
@@ -2445,6 +2545,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWorkspaceToMonitorPrevious => {
@@ -2453,6 +2555,8 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWorkspaceToMonitorNext => {
@@ -2461,14 +2565,18 @@ impl State {
                     if !self.maybe_warp_cursor_to_focus_centered() {
                         self.move_cursor_to_output(&output);
                     }
+                    // FIXME: granular
+                    self.niri.queue_redraw_all();
                 }
             }
             Action::MoveWorkspaceToMonitor(new_output) => {
                 if let Some(new_output) = self.niri.output_by_name_match(&new_output).cloned() {
-                    if self.niri.layout.move_workspace_to_output(&new_output)
-                        && !self.maybe_warp_cursor_to_focus_centered()
-                    {
-                        self.move_cursor_to_output(&new_output);
+                    if self.niri.layout.move_workspace_to_output(&new_output) {
+                        if !self.maybe_warp_cursor_to_focus_centered() {
+                            self.move_cursor_to_output(&new_output);
+                        }
+                        // FIXME: granular
+                        self.niri.queue_redraw_all();
                     }
                 }
             }
@@ -2486,10 +2594,11 @@ impl State {
                             output,
                             &new_output,
                         ) {
-                            // Cursor warp already calls `queue_redraw_all`
                             if !self.maybe_warp_cursor_to_focus_centered() {
                                 self.move_cursor_to_output(&new_output);
                             }
+                            // FIXME: granular
+                            self.niri.queue_redraw_all();
                         }
                     }
                 }
@@ -2796,6 +2905,9 @@ impl State {
                     shell.deactivate_action(action, time, &mut self.niri.activation_state);
                 }
             }
+            Action::ForceSendFrameCallbacks => {
+                self.niri.force_send_frame_callbacks();
+            }
             Action::TestAction => {
                 #[cfg(test)]
                 {
@@ -2803,6 +2915,124 @@ impl State {
                 }
             }
         }
+    }
+
+    fn move_window_to_new_workspace(
+        &mut self,
+        reference: Option<WorkspaceReference>,
+        below: bool,
+        focus: bool,
+    ) {
+        let reference = match reference.map(|r| self.niri.resolve_workspace_reference(r)) {
+            None => None,         // Use focused workspace.
+            Some(None) => return, // Workspace wasn't found.
+            Some(Some(r)) => Some(r),
+        };
+        let target_output = reference.as_ref().and_then(|(output, _)| output.clone());
+
+        self.niri
+            .layout
+            .move_to_new_workspace(reference, below, focus);
+
+        match target_output {
+            Some(output) if focus => {
+                if !self.maybe_warp_cursor_to_focus_centered() {
+                    self.move_cursor_to_output(&output);
+                }
+            }
+            _ => {
+                self.maybe_warp_cursor_to_focus();
+            }
+        }
+
+        // FIXME: granular
+        self.niri.queue_redraw_all();
+    }
+
+    fn move_column_to_new_workspace(
+        &mut self,
+        reference: Option<WorkspaceReference>,
+        below: bool,
+        focus: bool,
+    ) {
+        let reference = match reference.map(|r| self.niri.resolve_workspace_reference(r)) {
+            None => None,         // Use focused workspace.
+            Some(None) => return, // Workspace wasn't found.
+            Some(Some(r)) => Some(r),
+        };
+        let target_output = reference.as_ref().and_then(|(output, _)| output.clone());
+
+        self.niri
+            .layout
+            .move_column_to_new_workspace(reference, below, focus);
+
+        if focus {
+            if let Some(output) = target_output {
+                if !self.maybe_warp_cursor_to_focus_centered() {
+                    self.move_cursor_to_output(&output);
+                }
+            } else {
+                self.maybe_warp_cursor_to_focus();
+            }
+        }
+
+        // FIXME: granular
+        self.niri.queue_redraw_all();
+    }
+
+    pub fn maybe_clamp_to_window_grabbing_mouse(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        if !self.niri.keyboard_focus.is_layout() {
+            return pos;
+        }
+
+        // Interactive move while it's starting, interactive resize, popups...
+        // We do want to clamp while in ClickGrab though.
+        let pointer = self.niri.seat.get_pointer().unwrap();
+        let is_grabbed = pointer.with_grab(|_, grab| !grab.is::<ClickGrab<_>>());
+        if is_grabbed.unwrap_or(false) {
+            return pos;
+        }
+
+        let Some((win, output)) = self.niri.layout.focus_with_output() else {
+            return pos;
+        };
+        if win.rules().grab_mouse_when_focused != Some(true) {
+            return pos;
+        }
+        if self.niri.layout.interactive_move_is_moving() {
+            // The focused window is being interactively moved.
+            return pos;
+        }
+        let Some(monitor) = self.niri.layout.monitor_for_output(output) else {
+            return pos;
+        };
+
+        // This uses the final position during animations which is probably the less weird option.
+        // It matches warp-mouse-to-focus and tablet map-to-focused-window.
+        let Some(rect) = monitor.active_window_visual_rectangle() else {
+            return pos;
+        };
+
+        // We can't clamp to full size because the check for whether a rectangle contains a point is
+        // non-inclusive (i.e. point exactly at the rightmost/bottommost size coordinate is
+        // outside). The window's (logical integer) size is also rounded to physical pixels
+        // (potentially, upwards).
+        //
+        // So, subtract one physical pixel to ensure the pointer ends up inside.
+        let pixel = 1. / output.current_scale().fractional_scale();
+        let output_geo = self.niri.global_space.output_geometry(output).unwrap();
+        let mut rect = rect;
+        rect.loc += output_geo.loc.to_f64();
+        rect.size.w = f64::max(0., rect.size.w - pixel);
+        rect.size.h = f64::max(0., rect.size.h - pixel);
+
+        Point::from((
+            pos.x.clamp(rect.loc.x, rect.loc.x + rect.size.w),
+            pos.y.clamp(rect.loc.y, rect.loc.y + rect.size.h),
+        ))
     }
 
     fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) {
@@ -2938,6 +3168,8 @@ impl State {
             }
         }
 
+        new_pos = self.maybe_clamp_to_window_grabbing_mouse(new_pos);
+
         if let Some(output) = self.niri.screenshot_ui.selection_output() {
             let geom = self.niri.global_space.output_geometry(output).unwrap();
             let point = (new_pos - geom.loc.to_f64())
@@ -2991,7 +3223,9 @@ impl State {
             }
         }
 
-        self.niri.handle_focus_follows_mouse(&under);
+        if !pointer.is_grabbed() {
+            self.niri.handle_focus_follows_mouse(pos, &under);
+        }
 
         self.niri.pointer_contents.clone_from(&under);
 
@@ -3092,7 +3326,10 @@ impl State {
 
         let under = self.niri.contents_under(pos);
 
-        self.niri.handle_focus_follows_mouse(&under);
+        if !pointer.is_grabbed() {
+            let prev_location = pointer.current_location();
+            self.niri.handle_focus_follows_mouse(prev_location, &under);
+        }
 
         self.niri.pointer_contents.clone_from(&under);
 
@@ -3982,6 +4219,15 @@ impl State {
         let tablet_seat = self.niri.seat.tablet_seat();
         let tool = tablet_seat.get_tool(&event.tool());
         if let Some(tool) = tool {
+            if !tool.is_grabbed() && self.niri.popup_grab.is_none() {
+                let prev_location = self.niri.tablet_cursor_location.unwrap_or_else(|| {
+                    // Do focus-follows-mouse when entering the tablet.
+                    let pointer = self.niri.seat.get_pointer().unwrap();
+                    pointer.current_location()
+                });
+                self.niri.handle_focus_follows_mouse(prev_location, &under);
+            }
+
             let time = event.time();
 
             let frame = tablet::tool::AxisFrame {
@@ -4197,6 +4443,15 @@ impl State {
 
             match event.state() {
                 ProximityState::In => {
+                    if !tool.is_grabbed() && self.niri.popup_grab.is_none() {
+                        let prev_location = self.niri.tablet_cursor_location.unwrap_or_else(|| {
+                            // Do focus-follows-mouse when entering the tablet.
+                            let pointer = self.niri.seat.get_pointer().unwrap();
+                            pointer.current_location()
+                        });
+                        self.niri.handle_focus_follows_mouse(prev_location, &under);
+                    }
+
                     let frame = tablet::tool::AxisFrame {
                         pressure: event.pressure_has_changed().then(|| event.pressure()),
                         distance: event.distance_has_changed().then(|| event.distance()),
@@ -4985,6 +5240,27 @@ impl Niri {
         retain_press_binds(&mut self.pending_mouse_release_binds);
         retain_press_binds(&mut self.pending_tablet_release_binds);
     }
+
+    /// Returns output and workspace index for a workspace reference.
+    ///
+    /// The output is `None` if it matches the active output (because in this case, no cross-output
+    /// movement is necessary).
+    ///
+    /// Returns `None` if the reference doesn't match any workspace.
+    fn resolve_workspace_reference(
+        &self,
+        reference: WorkspaceReference,
+    ) -> Option<(Option<Output>, usize)> {
+        let (mut output, index) = self.find_output_and_workspace_index(reference)?;
+        if let Some(active) = self.layout.active_output() {
+            if output.as_ref() == Some(active) {
+                // No cross-output window movement is necessary.
+                output = None;
+            }
+        }
+
+        Some((output, index))
+    }
 }
 
 fn retain_press_binds<K>(binds: &mut HashMap<K, Bind>) {
@@ -5032,7 +5308,6 @@ fn is_bind_on_cooldown(bind: &Bind, cooldown_timers: &HashMap<Key, RegistrationT
 ///
 /// A bind whose press action is rate-limited by its cooldown is skipped entirely:
 /// No action runs, and no release action is recorded.
-#[allow(clippy::too_many_arguments)]
 fn should_intercept_key<'a>(
     suppressed_keys: &mut HashSet<Keycode>,
     pending_release_binds: &mut HashMap<Keycode, Bind>,
@@ -5127,7 +5402,7 @@ fn find_bind<'a, I: Iterator<Item = &'a Bind> + Clone>(
             let vt = (modified - KEY_XF86Switch_VT_1 + 1) as u8;
             Some(Action::ChangeVt(vt))
         }
-        KEY_XF86PowerOff if !disable_power_key_handling => Some(Action::Suspend),
+        KEY_XF86PowerOff if !disable_power_key_handling => Some(Action::PowerKeySuspend),
         _ => None,
     };
 
@@ -5390,6 +5665,7 @@ fn allowed_when_locked(action: &Action) -> bool {
         action,
         Action::ChangeVt(_)
             | Action::Suspend
+            | Action::PowerKeySuspend
             | Action::PowerOffMonitors
             | Action::PowerOnMonitors
             | Action::SwitchLayout(_)
@@ -5437,6 +5713,7 @@ fn allowed_during_screenshot(action: &Action) -> bool {
         Action::Quit(_)
             | Action::ChangeVt(_)
             | Action::Suspend
+            | Action::PowerKeySuspend
             | Action::PowerOffMonitors
             | Action::PowerOnMonitors
             | Action::ToggleTouchpad
@@ -5444,13 +5721,13 @@ fn allowed_during_screenshot(action: &Action) -> bool {
             | Action::Spawn(_)
             | Action::SpawnSh(_)
             // The screenshot UI can handle these.
-            | Action::MoveColumnLeft
+            | Action::MoveColumnLeft(_)
             | Action::MoveColumnLeftOrToMonitorLeft
-            | Action::MoveColumnRight
+            | Action::MoveColumnRight(_)
             | Action::MoveColumnRightOrToMonitorRight
-            | Action::MoveWindowUp
+            | Action::MoveWindowUp(_)
             | Action::MoveWindowUpOrToWorkspaceUp
-            | Action::MoveWindowDown
+            | Action::MoveWindowDown(_)
             | Action::MoveWindowDownOrToWorkspaceDown
             | Action::MoveColumnToMonitorLeft
             | Action::MoveColumnToMonitorRight
@@ -6430,15 +6707,15 @@ mod tests {
         // allowed while the screenshot UI is open.
         let both = |press, release| close_bind(BoundAction::Both { press, release });
         assert!(!bind_allowed_during_screenshot(
-            &both(Action::MoveColumnLeft, Action::CloseWindow),
+            &both(Action::MoveColumnLeft(true), Action::CloseWindow),
             true
         ));
         assert!(!bind_allowed_during_screenshot(
-            &both(Action::CloseWindow, Action::MoveColumnLeft),
+            &both(Action::CloseWindow, Action::MoveColumnLeft(true)),
             true
         ));
         assert!(bind_allowed_during_screenshot(
-            &both(Action::MoveColumnLeft, Action::MoveWindowUp),
+            &both(Action::MoveColumnLeft(true), Action::MoveWindowUp(true)),
             true
         ));
     }
@@ -6446,7 +6723,7 @@ mod tests {
     #[test]
     fn bind_allowed_during_screenshot_requires_only_the_single_action() {
         assert!(bind_allowed_during_screenshot(
-            &close_bind(BoundAction::Press(Action::MoveColumnLeft)),
+            &close_bind(BoundAction::Press(Action::MoveColumnLeft(true))),
             true
         ));
         assert!(!bind_allowed_during_screenshot(
@@ -6461,17 +6738,17 @@ mod tests {
         // not block it.
         let both = |press, release| close_bind(BoundAction::Both { press, release });
         assert!(bind_allowed_during_screenshot(
-            &both(Action::MoveColumnLeft, Action::CloseWindow),
+            &both(Action::MoveColumnLeft(true), Action::CloseWindow),
             false
         ));
         assert!(bind_allowed_during_screenshot(
-            &both(Action::CloseWindow, Action::MoveColumnLeft),
+            &both(Action::CloseWindow, Action::MoveColumnLeft(true)),
             false
         ));
 
         // A release-only bind has no press to undo, so its own action must be allowed.
         assert!(bind_allowed_during_screenshot(
-            &close_bind(BoundAction::Release(Action::MoveColumnLeft)),
+            &close_bind(BoundAction::Release(Action::MoveColumnLeft(true))),
             false
         ));
         assert!(!bind_allowed_during_screenshot(

@@ -12,6 +12,7 @@ mod force_render_fps;
 mod fullscreen;
 mod layer_shell;
 mod output_reservation;
+mod pointer_warping;
 mod remove_output;
 mod transactions;
 mod virtual_pointer;
